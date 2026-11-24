@@ -22,7 +22,29 @@ GitHub Secrets: `DEPLOY_SSH_KEY`(서버 SSH 개인 키), `DEPLOY_HOST`(서버 �
 
 ## 배포
 
-`main`에 push하면 workflow가 `Caddyfile` 문법을 검사하고, `compose.yaml`과 `Caddyfile`을 `~/infra/`에 복사한 뒤 `caddy reload`한다. 새 Caddy가 아직 떠 있지 않으면(전환 전) 복사만 한다.
+`main`에 push하면 workflow가 Caddy 이미지(`Dockerfile`)를 빌드해 `ghcr.io/b-now-29/infra-caddy`에 올리고, 그 이미지로 `Caddyfile` 문법을 검사한다. 그다음 `compose.yaml`과 `Caddyfile`을 `~/infra/`에 복사하고, `.env`에 `CADDY_TAG=<커밋 SHA>`를 적은 뒤 `docker compose pull && up -d`와 `caddy reload`를 한다. 새 Caddy가 아직 떠 있지 않으면(전환 전) 복사만 한다.
+
+- 이미지는 기본 `caddy`에 요청 횟수 제한 모듈(`mholt/caddy-ratelimit`)을 더한 것이다. 기본 `caddy:2`로는 이 `Caddyfile`이 읽히지 않는다.
+- 서버는 zipgwan 배포 때 GHCR에 로그인해 두었다(`read:packages` 토큰). 같은 로그인으로 이 이미지도 받는다.
+- **`Dockerfile`이 바뀐 배포는 Caddy 컨테이너를 다시 만든다.** 그동안 두 앱이 수 초 끊기고 스타디움 WebSocket이 모두 끊긴다. 경기 중에는 merge하지 않는다. `Caddyfile`만 바뀐 배포는 이미지가 같아 reload만 한다.
+- 되돌리기: `~/infra/.env`의 `CADDY_TAG`를 이전 커밋 SHA로 바꾸고 `cd ~/infra && docker compose up -d`. 서버에는 지금 이미지와 최근 3개만 남는다.
+
+## 스타디움 `/api` 요청 횟수 제한
+
+`stadium.{$DOMAIN}`의 `/api/*`는 IP마다 1분에 120번까지 받는다. 넘으면 `429`와 `Retry-After`를 돌려준다. WebSocket(`/ws/stadium`)과 `/privacy`는 세지 않는다. 배경은 [infra#3](https://github.com/b-now-29/infra/issues/3).
+
+한도 바꾸기(재배포 불필요, Caddy 컨테이너가 다시 만들어져 수 초 끊긴다):
+```bash
+cd ~/infra
+echo 'STADIUM_API_RATE_EVENTS=300' >> .env    # 횟수
+echo 'STADIUM_API_RATE_WINDOW=1m' >> .env     # 창
+docker compose up -d
+```
+
+확인:
+```bash
+for i in $(seq 1 130); do curl -s -o /dev/null -w '%{http_code}\n' https://stadium.shwan.be/api/matches; done | sort | uniq -c   # 120번 200, 나머지 429. 이 IP는 1분 동안 /api가 막힌다
+```
 
 ## 처음 전환 (한 번, 한가한 시간에, 수 초 중단)
 

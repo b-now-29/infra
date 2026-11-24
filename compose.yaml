@@ -1,7 +1,8 @@
 # 공용 Caddy. 서버의 ~/infra/에서 돈다. 앱들은 외부 네트워크 edge로 붙고, Caddy는 서비스 이름(app:8080, stadium:8080)으로 넘긴다.
 services:
   caddy:
-    image: caddy:2
+    # 요청 횟수 제한 모듈을 넣은 이미지(Dockerfile). CI가 커밋 SHA 태그로 올리고 CADDY_TAG를 .env에 적는다.
+    image: ghcr.io/b-now-29/infra-caddy:${CADDY_TAG:-latest}
     restart: unless-stopped
     ports:
       - "80:80"
@@ -9,6 +10,9 @@ services:
       - "443:443/udp"
     environment:
       DOMAIN: ${DOMAIN:?DOMAIN을 서버의 ~/infra/.env에 설정하세요}
+      # /api/* 요청 횟수 제한(Caddyfile). .env에 없으면 1m에 120번.
+      STADIUM_API_RATE_EVENTS: ${STADIUM_API_RATE_EVENTS:-120}
+      STADIUM_API_RATE_WINDOW: ${STADIUM_API_RATE_WINDOW:-1m}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       # /java-quiz 정적 파일. b-now-29/app 서버 폴더(~/app/static)를 그대로 쓴다.

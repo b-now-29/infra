@@ -1,6 +1,6 @@
 name: Deploy
 
-# main에 push하면 Caddy 설정을 서버에 복사하고 다시 읽게 한다.
+# main에 push하면 Caddy 이미지를 빌드해 GHCR에 올리고, 설정을 서버에 복사한 뒤 새 이미지로 띄운다.
 on:
   push:
     branches: [ main ]
@@ -12,22 +12,48 @@ concurrency:
 
 permissions:
   contents: read
+  packages: write                # GHCR에 Caddy 이미지 push
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
+    env:
+      IMAGE: ghcr.io/b-now-29/infra-caddy
     steps:
       - uses: actions/checkout@v5
 
-      # Caddyfile 문법을 서버에 올리기 전에 확인한다.
-      - name: Caddyfile 검사
-        run: docker run --rm -e DOMAIN=example.com -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+      # 요청 횟수 제한 모듈을 넣은 Caddy(Dockerfile, infra#3). 서버에서 Go 빌드를 돌리지 않도록 여기서 빌드한다.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+
+      # Caddyfile 문법을 서버에 올리기 전에 확인한다. rate_limit은 기본 caddy에 없어서 방금 빌드한 이미지로 검사한다.
+      - name: Caddyfile 검사
+        run: docker run --rm -e DOMAIN=example.com -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" "$IMAGE:${{ github.sha }}" caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+      - name: 이미지 push
+        run: docker push --all-tags "$IMAGE"
+
+      # 서버는 zipgwan 배포 때문에 GHCR에 이미 로그인돼 있다(zipgwan deploy/README.md의 GHCR 로그인).
+      # CADDY_TAG를 서버의 .env에 적어 두어, 수동 docker compose up -d도 이 이미지를 쓰게 한다.
+      # 이미지가 바뀌면 up -d가 Caddy 컨테이너를 다시 만든다. 그동안 두 앱 모두 수 초 끊기고 WebSocket 연결이 끊긴다.
+      # infra-caddy 이미지는 지금 것과 최근 3개만 남긴다.
       - name: 서버에 배포
         env:
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           HOST: ${{ secrets.DEPLOY_HOST }}
+          CADDY_TAG: ${{ github.sha }}
         run: |
           mkdir -p ~/.ssh
           echo "$SSH_KEY" > ~/.ssh/id_ed25519
@@ -39,6 +65,11 @@ jobs:
           # 처음 한 번은 README의 전환 절차대로 손으로 올린다. 그 전에는 파일만 복사하고 끝낸다
           # (기존 app의 Caddy가 80/443을 쥐고 있어 새 Caddy가 뜰 수 없다).
           ssh ec2-user@"$HOST" "docker network create edge >/dev/null 2>&1 || true; cd ~/infra \
+            && touch .env && sed -i '/^CADDY_TAG=/d' .env && echo 'CADDY_TAG=$CADDY_TAG' >> .env \
             && if [ -n \"\$(docker compose ps --status running -q caddy)\" ]; then \
-                 docker compose up -d && docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile; \
+                 docker compose pull && docker compose up -d \
+                 && docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile \
+                 && docker image ls $IMAGE --format '{{.Tag}}' \
+                   | grep -v -e '^$CADDY_TAG\$' -e '^latest\$' | tail -n +4 \
+                   | xargs -r -I{} docker image rm $IMAGE:{}; \
                else echo '새 Caddy가 아직 떠 있지 않아 파일만 복사했습니다. README의 전환 절차를 따르세요.'; fi"
